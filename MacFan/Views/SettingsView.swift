@@ -28,10 +28,7 @@ public struct SettingsView: View {
                     .fill(CilydeBrand.accentLime)
                     .frame(width: 7, height: 7)
 
-                Text("MACFAN")
-                    .font(CilydeBrand.display(12.5, weight: .heavy))
-                    .tracking(2.2)
-                    .foregroundStyle(CilydeBrand.inkText(for: colorScheme))
+                MacFanWordmarkView()
 
                 Text("PREFERENCES")
                     .font(CilydeBrand.mono(9, weight: .medium))

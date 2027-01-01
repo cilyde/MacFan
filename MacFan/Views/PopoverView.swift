@@ -13,6 +13,7 @@ public struct PopoverView: View {
 
     @State private var expandedFanID: Int?
     @State private var sensorsExpanded = false
+    @State private var expandedSensorCategories: Set<SensorCategory> = []
     @State private var hoveredFooter: String?
 
     public init(
@@ -83,10 +84,7 @@ public struct PopoverView: View {
                 .fill(CilydeBrand.accentLime)
                 .frame(width: 7, height: 7)
 
-            Text("MACFAN")
-                .font(CilydeBrand.display(12.5, weight: .heavy))
-                .tracking(2.2)
-                .foregroundStyle(CilydeBrand.inkText(for: colorScheme))
+            MacFanWordmarkView()
 
             Text("COOLING")
                 .font(CilydeBrand.mono(9, weight: .medium))
@@ -477,17 +475,41 @@ public struct PopoverView: View {
                         .padding(.vertical, 12)
                         .background(CilydeBrand.bed(for: colorScheme))
                 } else {
+                    let groups = groupedSensors(from: sensors)
                     LazyVStack(spacing: 0) {
-                        ForEach(Array(sensors.prefix(14).enumerated()), id: \.element.id) { idx, sensor in
+                        ForEach(Array(groups.enumerated()), id: \.element.category) { idx, group in
+                            let isExpanded = expandedSensorCategories.contains(group.category)
                             if idx > 0 {
                                 InstrumentRule()
-                                    .opacity(0.55)
+                                    .opacity(0.7)
                             }
-                            SensorMatrixRow(
-                                sensor: sensor,
-                                history: engine.sensorHistory[sensor.id] ?? [],
-                                unit: unit
+                            SensorCategoryGroupRow(
+                                group: group,
+                                unit: unit,
+                                isExpanded: isExpanded,
+                                onToggleExpand: {
+                                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+                                        if isExpanded {
+                                            expandedSensorCategories.remove(group.category)
+                                        } else {
+                                            expandedSensorCategories.insert(group.category)
+                                        }
+                                    }
+                                }
                             )
+
+                            if isExpanded {
+                                ForEach(Array(group.sensors.enumerated()), id: \.element.id) { sIdx, sensor in
+                                    InstrumentRule()
+                                        .opacity(sIdx == 0 ? 0.55 : 0.35)
+                                    SensorMatrixRow(
+                                        sensor: sensor,
+                                        history: engine.sensorHistory[sensor.id] ?? [],
+                                        unit: unit,
+                                        indented: true
+                                    )
+                                }
+                            }
                         }
                     }
                     .background(CilydeBrand.bed(for: colorScheme))
@@ -542,6 +564,47 @@ public struct PopoverView: View {
         }
     }
 
+    private func groupedSensors(from sensors: [ThermalSensor]) -> [SensorCategoryGroup] {
+        let orderedCategories: [SensorCategory] = [.soc, .cpu, .gpu, .storage, .battery, .other]
+        return orderedCategories.compactMap { category in
+            let items = sensors
+                .filter { $0.category == category }
+                .sorted { lhs, rhs in
+                    if lhs.temperatureCelsius != rhs.temperatureCelsius {
+                        return lhs.temperatureCelsius > rhs.temperatureCelsius
+                    }
+                    return lhs.name < rhs.name
+                }
+            guard !items.isEmpty else { return nil }
+            let avg = items.map(\.temperatureCelsius).reduce(0, +) / Double(items.count)
+            let histories = items.compactMap { engine.sensorHistory[$0.id] }.filter { !$0.isEmpty }
+            let avgHistory = Self.averageSeries(histories)
+            return SensorCategoryGroup(
+                category: category,
+                sensors: items,
+                averageTemp: avg,
+                averageHistory: avgHistory
+            )
+        }
+    }
+
+    private static func averageSeries(_ seriesList: [[Double]]) -> [Double] {
+        guard let maxLen = seriesList.map(\.count).max(), maxLen > 0 else { return [] }
+        return (0..<maxLen).map { idx in
+            let offsetFromEnd = maxLen - 1 - idx
+            var sum = 0.0
+            var count = 0
+            for series in seriesList {
+                let sIdx = series.count - 1 - offsetFromEnd
+                if sIdx >= 0 {
+                    sum += series[sIdx]
+                    count += 1
+                }
+            }
+            return count > 0 ? sum / Double(count) : 0.0
+        }
+    }
+
     private func shortFanLabel(for fan: FanInfo) -> String {
         let lower = fan.name.lowercased()
         if lower.contains("left") { return "L" }
@@ -549,10 +612,14 @@ public struct PopoverView: View {
         return "F\(fan.index + 1)"
     }
 
-    private func formattedRPM(_ value: Int) -> String {
+    private static let rpmFormatter: NumberFormatter = {
         let formatter = NumberFormatter()
         formatter.numberStyle = .decimal
-        return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
+        return formatter
+    }()
+
+    private func formattedRPM(_ value: Int) -> String {
+        Self.rpmFormatter.string(from: NSNumber(value: value)) ?? "\(value)"
     }
 }
 
@@ -632,11 +699,10 @@ private struct FanChannelView: View {
 
                         VStack(alignment: .trailing, spacing: 1) {
                             HStack(alignment: .firstTextBaseline, spacing: 3) {
-                                AnimatedNumber(
-                                    "\(Int(fan.actualRPM.rounded()))",
-                                    font: CilydeBrand.mono(17, weight: .bold),
-                                    color: CilydeBrand.inkText(for: colorScheme)
-                                )
+                                Text("\(Int(fan.actualRPM.rounded()))")
+                                    .font(CilydeBrand.mono(17, weight: .bold))
+                                    .foregroundStyle(CilydeBrand.inkText(for: colorScheme))
+                                    .monospacedDigit()
                                 Text("RPM")
                                     .font(CilydeBrand.mono(8, weight: .medium))
                                     .foregroundStyle(CilydeBrand.dimText(for: colorScheme))
@@ -900,6 +966,75 @@ private struct FanChannelView: View {
     }
 }
 
+// MARK: - Sensor Category Group Row
+
+private struct SensorCategoryGroup {
+    let category: SensorCategory
+    let sensors: [ThermalSensor]
+    let averageTemp: Double
+    let averageHistory: [Double]
+}
+
+private struct SensorCategoryGroupRow: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let group: SensorCategoryGroup
+    let unit: TemperatureUnit
+    let isExpanded: Bool
+    let onToggleExpand: () -> Void
+
+    private var badgeColor: Color {
+        CilydeBrand.thermalColor(for: group.averageTemp, scheme: colorScheme)
+    }
+
+    var body: some View {
+        Button(action: onToggleExpand) {
+            HStack(spacing: 10) {
+                Rectangle()
+                    .fill(badgeColor)
+                    .frame(width: 5, height: 5)
+
+                HStack(spacing: 6) {
+                    Text(group.category.rawValue.uppercased())
+                        .font(CilydeBrand.mono(10, weight: .bold))
+                        .tracking(0.8)
+                        .foregroundStyle(CilydeBrand.inkText(for: colorScheme))
+
+                    Text("\(group.sensors.count)")
+                        .font(CilydeBrand.mono(8.5, weight: .semibold))
+                        .foregroundStyle(CilydeBrand.subText(for: colorScheme))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .overlay(
+                            Rectangle()
+                                .strokeBorder(CilydeBrand.rule(for: colorScheme), lineWidth: 1)
+                        )
+                }
+
+                Spacer()
+
+                SparklineView(samples: group.averageHistory, color: badgeColor, width: 48, height: 14, showFill: false)
+
+                Text(unit.format(group.averageTemp, decimals: 1))
+                    .font(CilydeBrand.mono(10, weight: .bold))
+                    .foregroundStyle(badgeColor)
+                    .frame(width: 48, alignment: .trailing)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(CilydeBrand.dimText(for: colorScheme))
+                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .background(isExpanded ? CilydeBrand.surface(for: colorScheme).opacity(0.6) : Color.clear)
+    }
+}
+
 // MARK: - Sensor Matrix Row
 
 private struct SensorMatrixRow: View {
@@ -907,6 +1042,7 @@ private struct SensorMatrixRow: View {
     let sensor: ThermalSensor
     let history: [Double]
     let unit: TemperatureUnit
+    var indented: Bool = false
 
     private var badgeColor: Color {
         CilydeBrand.thermalColor(for: sensor.temperatureCelsius, scheme: colorScheme)
@@ -933,7 +1069,8 @@ private struct SensorMatrixRow: View {
                 .foregroundStyle(badgeColor)
                 .frame(width: 48, alignment: .trailing)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 7)
+        .padding(.leading, indented ? 28 : 16)
+        .padding(.trailing, indented ? 30 : 16)
+        .padding(.vertical, 6)
     }
 }

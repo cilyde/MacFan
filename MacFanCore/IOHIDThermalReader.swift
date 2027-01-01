@@ -15,10 +15,10 @@ private func IOHIDEventSystemClientCreate(_ allocator: CFAllocator?) -> IOHIDEve
 private func IOHIDEventSystemClientSetMatching(_ client: IOHIDEventSystemClientRef, _ match: CFDictionary)
 
 @_silgen_name("IOHIDEventSystemClientCopyServices")
-private func IOHIDEventSystemClientCopyServices(_ client: IOHIDEventSystemClientRef) -> CFArray?
+private func IOHIDEventSystemClientCopyServices(_ client: IOHIDEventSystemClientRef) -> Unmanaged<CFArray>?
 
 @_silgen_name("IOHIDServiceClientCopyProperty")
-private func IOHIDServiceClientCopyProperty(_ service: IOHIDServiceClientRef, _ key: CFString) -> CFTypeRef?
+private func IOHIDServiceClientCopyProperty(_ service: IOHIDServiceClientRef, _ key: CFString) -> Unmanaged<CFTypeRef>?
 
 @_silgen_name("IOHIDServiceClientCopyEvent")
 private func IOHIDServiceClientCopyEvent(
@@ -31,23 +31,71 @@ private func IOHIDServiceClientCopyEvent(
 @_silgen_name("IOHIDEventGetFloatValue")
 private func IOHIDEventGetFloatValue(_ event: IOHIDEventRef, _ field: UInt32) -> Double
 
+@_silgen_name("CFRelease")
+private func cfRelease(_ ref: OpaquePointer)
+
 private let kIOHIDEventTypeTemperature: Int64 = 15
 private let kIOHIDEventFieldTemperatureLevel: UInt32 = 15 << 16
 
 public final class IOHIDThermalReader: @unchecked Sendable {
+    private struct CachedService {
+        let service: IOHIDServiceClientRef
+        let id: String
+        let name: String
+        let category: SensorCategory
+    }
+
     private let lock = NSLock()
     private var client: IOHIDEventSystemClientRef?
+    private var cachedServicesArray: CFArray?
+    private var cachedServices: [CachedService] = []
     private var cachedNames: [String: String] = [:]
 
     public init() {}
 
-    public func readTemperatures() -> [ThermalSensor] {
+    deinit {
+        cachedServices.removeAll()
+        cachedServicesArray = nil
+        if let client {
+            cfRelease(client)
+        }
+    }
+
+    /// Invalidates cached HID service handles (e.g. after system wake).
+    public func invalidateCache() {
+        lock.lock()
+        defer { lock.unlock() }
+        cachedServices.removeAll()
+        cachedServicesArray = nil
+    }
+
+    public func readTemperatures(
+        categories: Set<SensorCategory>? = nil,
+        sensorIDs: Set<String>? = nil
+    ) -> [ThermalSensor] {
         lock.lock()
         defer { lock.unlock() }
 
+        if cachedServices.isEmpty {
+            rebuildServiceCacheLocked()
+        }
+
+        let results = readFromCachedServicesLocked(categories: categories, sensorIDs: sensorIDs)
+        if results.isEmpty && !cachedServices.isEmpty && categories == nil && sensorIDs == nil {
+            // Re-enumerate once in case HID services were reset
+            rebuildServiceCacheLocked()
+            return readFromCachedServicesLocked(categories: categories, sensorIDs: sensorIDs)
+        }
+        return results
+    }
+
+    private func rebuildServiceCacheLocked() {
+        cachedServices.removeAll()
+        cachedServicesArray = nil
+
         if client == nil {
             guard let created = IOHIDEventSystemClientCreate(kCFAllocatorDefault) else {
-                return []
+                return
             }
             let matching: [String: Any] = [
                 "PrimaryUsagePage": 0xFF00,
@@ -58,29 +106,20 @@ public final class IOHIDThermalReader: @unchecked Sendable {
         }
 
         guard let client,
-              let servicesCF = IOHIDEventSystemClientCopyServices(client) else {
-            return []
+              let servicesCF = IOHIDEventSystemClientCopyServices(client)?.takeRetainedValue() else {
+            return
         }
 
         let count = CFArrayGetCount(servicesCF)
-        var results: [ThermalSensor] = []
-        results.reserveCapacity(count)
+        var built: [CachedService] = []
+        built.reserveCapacity(count)
 
         for i in 0..<count {
             let rawPtr = CFArrayGetValueAtIndex(servicesCF, i)
             let service = unsafeBitCast(rawPtr, to: IOHIDServiceClientRef.self)
 
-            guard let event = IOHIDServiceClientCopyEvent(service, kIOHIDEventTypeTemperature, 0, 0) else {
-                continue
-            }
-
-            let temp = IOHIDEventGetFloatValue(event, kIOHIDEventFieldTemperatureLevel)
-            guard temp.isFinite, temp > 5.0, temp < 125.0 else {
-                continue
-            }
-
             let rawName: String
-            if let prop = IOHIDServiceClientCopyProperty(service, "Product" as CFString) as? String,
+            if let prop = IOHIDServiceClientCopyProperty(service, "Product" as CFString)?.takeRetainedValue() as? String,
                !prop.isEmpty {
                 rawName = prop
             } else {
@@ -92,15 +131,54 @@ public final class IOHIDThermalReader: @unchecked Sendable {
                 continue
             }
 
-            let cleanName = internCleanName(rawName)
-            let category = categorize(rawName)
-            let id = "hid:\(rawName)"
+            built.append(
+                CachedService(
+                    service: service,
+                    id: "hid:\(rawName)",
+                    name: internCleanName(rawName),
+                    category: categorize(rawName)
+                )
+            )
+        }
+
+        // Hold CFArray so its retained IOHIDServiceClientRef elements stay alive
+        cachedServicesArray = servicesCF
+        cachedServices = built
+    }
+
+    private func readFromCachedServicesLocked(
+        categories: Set<SensorCategory>?,
+        sensorIDs: Set<String>?
+    ) -> [ThermalSensor] {
+        var results: [ThermalSensor] = []
+        results.reserveCapacity(cachedServices.count)
+
+        for entry in cachedServices {
+            if let categories, let sensorIDs {
+                if !categories.contains(entry.category) && !sensorIDs.contains(entry.id) {
+                    continue
+                }
+            } else if let categories, !categories.contains(entry.category) {
+                continue
+            } else if let sensorIDs, !sensorIDs.contains(entry.id) {
+                continue
+            }
+
+            guard let event = IOHIDServiceClientCopyEvent(entry.service, kIOHIDEventTypeTemperature, 0, 0) else {
+                continue
+            }
+            defer { cfRelease(event) }
+
+            let temp = IOHIDEventGetFloatValue(event, kIOHIDEventFieldTemperatureLevel)
+            guard temp.isFinite, temp > 5.0, temp < 125.0 else {
+                continue
+            }
 
             results.append(
                 ThermalSensor(
-                    id: id,
-                    name: cleanName,
-                    category: category,
+                    id: entry.id,
+                    name: entry.name,
+                    category: entry.category,
                     temperatureCelsius: temp
                 )
             )

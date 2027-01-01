@@ -244,3 +244,37 @@ public struct CilydeWordmarkView: View {
         }
     }
 }
+
+/// Renders the MacFan wordmark with `M` and `F` slightly taller than `AC` and `AN`.
+public struct MacFanWordmarkView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    public let size: CGFloat
+    public let smallSize: CGFloat
+    public let weight: Font.Weight
+    public let tracking: CGFloat
+
+    public init(
+        size: CGFloat = 15.5,
+        smallSize: CGFloat = 11.5,
+        weight: Font.Weight = .heavy,
+        tracking: CGFloat = 2.0
+    ) {
+        self.size = size
+        self.smallSize = smallSize
+        self.weight = weight
+        self.tracking = tracking
+    }
+
+    public var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 0) {
+            Text("M").font(CilydeBrand.display(size, weight: weight))
+            Text("AC").font(CilydeBrand.display(smallSize, weight: weight))
+            Text("F").font(CilydeBrand.display(size, weight: weight))
+            Text("AN").font(CilydeBrand.display(smallSize, weight: weight))
+        }
+        .tracking(tracking)
+        .foregroundStyle(CilydeBrand.inkText(for: colorScheme))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("MacFan")
+    }
+}

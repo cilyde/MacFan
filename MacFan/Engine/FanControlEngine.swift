@@ -22,10 +22,13 @@ public final class FanControlEngine {
     private let smcReader = SMCClient()
     private let pollQueue = DispatchQueue(label: "com.mohamed.MacFan.poll", qos: .utility)
     private var pollTimer: DispatchSourceTimer?
-    private var evaluators: [Int: FanCurveEvaluator] = [:]
-    private var simulatedRPMs: [Int: Double] = [0: 1650, 1: 1650]
-    private var lastAppliedTargets: [Int: Double] = [:]
-    private var isPausedForSleep = false
+    @ObservationIgnored private var historyBuffer: [String: [Double]] = [:]
+    @ObservationIgnored private var evaluators: [Int: FanCurveEvaluator] = [:]
+    @ObservationIgnored private var simulatedRPMs: [Int: Double] = [0: 1650, 1: 1650]
+    @ObservationIgnored private var lastAppliedTargets: [Int: Double] = [:]
+    @ObservationIgnored private var isPausedForSleep = false
+
+    @ObservationIgnored public var onMenuBarNeedsUpdate: (() -> Void)?
 
     private static let maxHistorySamples = 60
 
@@ -56,14 +59,24 @@ public final class FanControlEngine {
     public func handleDidWake() {
         isPausedForSleep = false
         lastAppliedTargets.removeAll()
+        hidReader.invalidateCache()
         pollNow()
+    }
+
+    public func syncHistoryForVisiblePopover() {
+        sensorHistory = historyBuffer
     }
 
     public func rescheduleTimer() {
         pollTimer?.cancel()
-        let interval = renderPolicy.isPopoverVisible
-            ? min(settings.pollIntervalSeconds, 1.0)
-            : max(settings.pollIntervalSeconds, 2.0)
+        let interval: TimeInterval
+        if renderPolicy.isPopoverVisible {
+            interval = settings.pollIntervalSeconds
+        } else if hasAnyManualFanMode() {
+            interval = min(5.0, max(settings.pollIntervalSeconds, 2.0))
+        } else {
+            interval = max(settings.pollIntervalSeconds, 4.0)
+        }
 
         let timer = Self.makePollTimer(queue: pollQueue, interval: interval) { [weak self] in
             Task { @MainActor in
@@ -73,17 +86,24 @@ public final class FanControlEngine {
         pollTimer = timer
     }
 
+    private func hasAnyManualFanMode() -> Bool {
+        if !settings.fanModes.isEmpty {
+            return settings.fanModes.values.contains { $0 != .auto }
+        }
+        return settings.activePreset != .auto
+    }
+
     nonisolated private static func makePollTimer(
         queue: DispatchQueue,
         interval: TimeInterval,
         onTick: @escaping @Sendable () -> Void
     ) -> DispatchSourceTimer {
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        let leewayMs = Int(interval * 200.0) // 20% leeway for energy efficiency
+        let leewayMs = Int(interval * 250.0) // 25% leeway for energy-efficient timer coalescing
         timer.schedule(
             deadline: .now() + interval,
             repeating: interval,
-            leeway: .milliseconds(max(100, leewayMs))
+            leeway: .milliseconds(max(150, leewayMs))
         )
         timer.setEventHandler {
             onTick()
@@ -108,6 +128,7 @@ public final class FanControlEngine {
         settings.fanModes = updatedModes
         lastAppliedTargets.removeAll()
         applyControl(using: snapshot)
+        rescheduleTimer()
     }
 
     public func setMode(_ mode: FanControlMode, forFan index: Int) {
@@ -116,6 +137,7 @@ public final class FanControlEngine {
         evaluators[index]?.reset()
         lastAppliedTargets.removeValue(forKey: index)
         applyControl(using: snapshot)
+        rescheduleTimer()
     }
 
     public func mode(forFan index: Int, minRPM: Double, maxRPM: Double) -> FanControlMode {
@@ -125,6 +147,62 @@ public final class FanControlEngine {
         return FanPresetFactory.mode(for: settings.activePreset, minRPM: minRPM, maxRPM: maxRPM)
     }
 
+    private enum SensorPollScope: Sendable {
+        case full
+        case none
+        case filtered(categories: Set<SensorCategory>, sensorIDs: Set<String>)
+    }
+
+    private func currentPollScope() -> SensorPollScope {
+        if renderPolicy.isPopoverVisible || snapshot.sensors.isEmpty {
+            return .full
+        }
+
+        var categories = Set<SensorCategory>()
+        var sensorIDs = Set<String>()
+        var needsAll = false
+
+        // 1. Menu bar temperature source (skip if menu bar hides temp)
+        if settings.menuBarDisplay == .tempAndRPM || settings.menuBarDisplay == .tempOnly {
+            switch settings.mainTempSource {
+            case .chip: categories.insert(.soc)
+            case .cpu: categories.insert(.cpu)
+            case .gpu: categories.insert(.gpu)
+            case .storage: categories.insert(.storage)
+            case .battery: categories.insert(.battery)
+            case .hottest: needsAll = true
+            case .sensor(let id, _): sensorIDs.insert(id)
+            }
+        }
+
+        // 2. Active fan curve sources
+        let activeModes: [FanControlMode]
+        if !settings.fanModes.isEmpty {
+            activeModes = Array(settings.fanModes.values)
+        } else {
+            activeModes = [FanPresetFactory.mode(for: settings.activePreset, minRPM: 1200, maxRPM: 5800)]
+        }
+
+        for mode in activeModes {
+            if case .sensorCurve(let config) = mode {
+                switch config.sensorID {
+                case FanCurveConfig.aggregateMaxSensorID: categories.insert(.soc)
+                case FanCurveConfig.aggregateCPUAvgSensorID: categories.insert(.cpu)
+                case FanCurveConfig.aggregateGPUMaxSensorID: categories.insert(.gpu)
+                default: sensorIDs.insert(config.sensorID)
+                }
+            }
+        }
+
+        if needsAll {
+            return .full
+        }
+        if categories.isEmpty && sensorIDs.isEmpty {
+            return .none
+        }
+        return .filtered(categories: categories, sensorIDs: sensorIDs)
+    }
+
     public func pollNow() {
         guard !isPausedForSleep else { return }
 
@@ -132,13 +210,15 @@ public final class FanControlEngine {
         let smcReader = self.smcReader
         let simulateIfNone = settings.simulateFansIfNone
         let simRPMs = self.simulatedRPMs
+        let scope = currentPollScope()
 
         Self.performPoll(
             on: pollQueue,
             hidReader: hidReader,
             smcReader: smcReader,
             simulateIfNone: simulateIfNone,
-            simRPMs: simRPMs
+            simRPMs: simRPMs,
+            scope: scope
         ) { [weak self] nextSnapshot, fanCount, usingSim in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -158,10 +238,17 @@ public final class FanControlEngine {
                     true
                 }
 
-                if !nextSnapshot.isVisuallyEquivalent(to: self.snapshot)
+                let snapshotChanged = !nextSnapshot.isVisuallyEquivalent(to: self.snapshot)
                     || displayTempChanged
-                    || self.renderPolicy.isPopoverVisible {
+                    || self.snapshot.sensors.isEmpty
+                if snapshotChanged {
                     self.snapshot = nextSnapshot
+                    if self.renderPolicy.isPopoverVisible {
+                        self.sensorHistory = self.historyBuffer
+                    }
+                    self.onMenuBarNeedsUpdate?()
+                } else if self.renderPolicy.isPopoverVisible {
+                    self.sensorHistory = self.historyBuffer
                 }
             }
         }
@@ -173,30 +260,55 @@ public final class FanControlEngine {
         smcReader: SMCClient,
         simulateIfNone: Bool,
         simRPMs: [Int: Double],
+        scope: SensorPollScope,
         completion: @escaping @Sendable (ThermalSnapshot, Int, Bool) -> Void
     ) {
         queue.async {
-            let smcSensors = smcReader.readSMCTemperatures()
-            var sensors = hidReader.readTemperatures()
-            if sensors.isEmpty {
-                sensors = smcSensors
-            } else if !smcSensors.isEmpty {
-                // Merge AppleSMC CPU core, GPU cluster, memory & ambient sensors alongside IOHID sensors
-                var existingCategories = Set(sensors.map(\.category))
-                existingCategories.remove(.cpu)
-                existingCategories.remove(.gpu)
-                existingCategories.remove(.other)
-                var seenIDs = Set(sensors.map(\.id))
-                for sensor in smcSensors where !seenIDs.contains(sensor.id) {
-                    if sensor.category == .cpu
-                        || sensor.category == .gpu
-                        || sensor.category == .other
-                        || !existingCategories.contains(sensor.category) {
-                        sensors.append(sensor)
-                        seenIDs.insert(sensor.id)
+            var sensors: [ThermalSensor] = []
+            switch scope {
+            case .none:
+                break
+            case .full:
+                let smcSensors = smcReader.readSMCTemperatures()
+                sensors = hidReader.readTemperatures()
+                if sensors.isEmpty {
+                    sensors = smcSensors
+                } else if !smcSensors.isEmpty {
+                    // Merge AppleSMC CPU core, GPU cluster, memory & ambient sensors alongside IOHID sensors
+                    var existingCategories = Set(sensors.map(\.category))
+                    existingCategories.remove(.cpu)
+                    existingCategories.remove(.gpu)
+                    existingCategories.remove(.other)
+                    var seenIDs = Set(sensors.map(\.id))
+                    for sensor in smcSensors where !seenIDs.contains(sensor.id) {
+                        if sensor.category == .cpu
+                            || sensor.category == .gpu
+                            || sensor.category == .other
+                            || !existingCategories.contains(sensor.category) {
+                            sensors.append(sensor)
+                            seenIDs.insert(sensor.id)
+                        }
+                    }
+                    sensors.sort { $0.temperatureCelsius > $1.temperatureCelsius }
+                }
+            case .filtered(let categories, let sensorIDs):
+                let catArg = categories.isEmpty ? nil : categories
+                let idArg = sensorIDs.isEmpty ? nil : sensorIDs
+                sensors = hidReader.readTemperatures(categories: catArg, sensorIDs: idArg)
+                let needsSMCID = sensorIDs.contains { $0.hasPrefix("smc:") }
+                if sensors.isEmpty || needsSMCID {
+                    let smcSensors = smcReader.readSMCTemperatures(categories: catArg, sensorIDs: idArg)
+                    if sensors.isEmpty {
+                        sensors = smcSensors
+                    } else {
+                        var seen = Set(sensors.map(\.id))
+                        for s in smcSensors where !seen.contains(s.id) {
+                            sensors.append(s)
+                            seen.insert(s.id)
+                        }
+                        sensors.sort { $0.temperatureCelsius > $1.temperatureCelsius }
                     }
                 }
-                sensors.sort { $0.temperatureCelsius > $1.temperatureCelsius }
             }
             let realFans = smcReader.readFans()
             let fanCount = realFans.count
@@ -239,12 +351,12 @@ public final class FanControlEngine {
 
     private func recordHistory(from snap: ThermalSnapshot) {
         for sensor in snap.sensors {
-            var arr = sensorHistory[sensor.id] ?? []
+            var arr = historyBuffer[sensor.id] ?? []
             arr.append(sensor.temperatureCelsius)
             if arr.count > Self.maxHistorySamples {
                 arr.removeFirst(arr.count - Self.maxHistorySamples)
             }
-            sensorHistory[sensor.id] = arr
+            historyBuffer[sensor.id] = arr
         }
     }
 

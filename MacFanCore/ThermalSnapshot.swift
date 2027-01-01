@@ -150,6 +150,9 @@ public struct ThermalSnapshot: Equatable, Sendable {
         // Quantize display-critical fields so SwiftUI skips redundant re-renders
         var hasher = Hasher()
         hasher.combine(Int((self.primaryTemp * 2.0).rounded())) // 0.5°C bucket
+        hasher.combine(socMax.map { Int(($0 * 2.0).rounded()) })
+        hasher.combine(cpuAvg.map { Int(($0 * 2.0).rounded()) })
+        hasher.combine(gpuMax.map { Int(($0 * 2.0).rounded()) })
         for fan in fans {
             hasher.combine(fan.index)
             hasher.combine(Int((fan.actualRPM / 10.0).rounded())) // 10 RPM bucket

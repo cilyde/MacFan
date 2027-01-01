@@ -175,6 +175,8 @@ public final class SMCClient: @unchecked Sendable {
     private var connection: io_connect_t = 0
     private var keyInfoCache: [String: SMCKeyData_keyInfo_t] = [:]
     private var missingKeys = Set<String>()
+    private var cachedFanCount: Int?
+    private var cachedFanMeta: [Int: (name: String, minRPM: Double, maxRPM: Double)] = [:]
 
     public init() {}
 
@@ -286,9 +288,16 @@ public final class SMCClient: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        guard let numData = try? readKeyLocked("FNum"),
-              let count = numData.bytes.first, count > 0 else {
-            return []
+        let count: Int
+        if let cachedFanCount {
+            count = cachedFanCount
+        } else {
+            guard let numData = try? readKeyLocked("FNum"),
+                  let first = numData.bytes.first, first > 0 else {
+                return []
+            }
+            count = Int(first)
+            cachedFanCount = count
         }
 
         let forcedMask: UInt16? = {
@@ -297,12 +306,31 @@ public final class SMCClient: @unchecked Sendable {
         }()
 
         var fans: [FanInfo] = []
-        fans.reserveCapacity(Int(count))
+        fans.reserveCapacity(count)
 
-        for i in 0..<Int(count) {
+        for i in 0..<count {
+            let meta: (name: String, minRPM: Double, maxRPM: Double)
+            if let cached = cachedFanMeta[i] {
+                meta = cached
+            } else {
+                let minRPM = readNumericLocked("F\(i)Mn") ?? 1200
+                let maxRPM = readNumericLocked("F\(i)Mx") ?? 6000
+                let name: String = {
+                    if let idData = try? readKeyLocked("F\(i)ID"), idData.bytes.count > 4 {
+                        let textBytes = idData.bytes.dropFirst(4).prefix { $0 != 0 }
+                        if let parsed = String(bytes: textBytes, encoding: .utf8)?
+                            .trimmingCharacters(in: .whitespacesAndNewlines),
+                           !parsed.isEmpty {
+                            return parsed
+                        }
+                    }
+                    return count == 1 ? "Main Fan" : (i == 0 ? "Left Fan" : (i == 1 ? "Right Fan" : "Fan \(i + 1)"))
+                }()
+                meta = (name, minRPM, maxRPM)
+                cachedFanMeta[i] = meta
+            }
+
             let actual = readNumericLocked("F\(i)Ac") ?? 0
-            let minRPM = readNumericLocked("F\(i)Mn") ?? 1200
-            let maxRPM = readNumericLocked("F\(i)Mx") ?? 6000
             let target = readNumericLocked("F\(i)Tg") ?? actual
 
             let isManual: Bool
@@ -314,25 +342,13 @@ public final class SMCClient: @unchecked Sendable {
                 isManual = false
             }
 
-            let name: String = {
-                if let idData = try? readKeyLocked("F\(i)ID"), idData.bytes.count > 4 {
-                    let textBytes = idData.bytes.dropFirst(4).prefix { $0 != 0 }
-                    if let parsed = String(bytes: textBytes, encoding: .utf8)?
-                        .trimmingCharacters(in: .whitespacesAndNewlines),
-                       !parsed.isEmpty {
-                        return parsed
-                    }
-                }
-                return Int(count) == 1 ? "Main Fan" : (i == 0 ? "Left Fan" : (i == 1 ? "Right Fan" : "Fan \(i + 1)"))
-            }()
-
             fans.append(
                 FanInfo(
                     index: i,
-                    name: name,
+                    name: meta.name,
                     actualRPM: actual,
-                    minRPM: minRPM,
-                    maxRPM: maxRPM,
+                    minRPM: meta.minRPM,
+                    maxRPM: meta.maxRPM,
                     targetRPM: target,
                     isManual: isManual
                 )
@@ -418,7 +434,10 @@ public final class SMCClient: @unchecked Sendable {
     }
 
     /// SMC temperature keys for both Apple Silicon (CPU cores, GPU clusters, storage) and Intel Macs.
-    public func readSMCTemperatures() -> [ThermalSensor] {
+    public func readSMCTemperatures(
+        categories: Set<SensorCategory>? = nil,
+        sensorIDs: Set<String>? = nil
+    ) -> [ThermalSensor] {
         lock.lock()
         defer { lock.unlock() }
 
@@ -461,10 +480,18 @@ public final class SMCClient: @unchecked Sendable {
 
         var results: [ThermalSensor] = []
         for (key, name, cat) in knownKeys {
+            let id = "smc:\(key)"
+            if let categories, let sensorIDs {
+                if !categories.contains(cat) && !sensorIDs.contains(id) { continue }
+            } else if let categories, !categories.contains(cat) {
+                continue
+            } else if let sensorIDs, !sensorIDs.contains(id) {
+                continue
+            }
             if let val = readNumericLocked(key), val > 5.0, val < 125.0 {
                 results.append(
                     ThermalSensor(
-                        id: "smc:\(key)",
+                        id: id,
                         name: name,
                         category: cat,
                         temperatureCelsius: val

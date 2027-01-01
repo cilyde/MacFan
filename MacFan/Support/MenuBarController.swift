@@ -12,8 +12,7 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
     private let openSettingsAction: () -> Void
 
     private var lastRenderedLoadBucket: Int = -999
-    private var cachedDialImage: NSImage?
-    private var updateTask: Task<Void, Never>?
+    private var dialImageCache: [Int: NSImage] = [:]
     private var dialAnimationTask: Task<Void, Never>?
     private var hasInitialRender = false
     private var displayedLoad: Double = 0.0
@@ -39,7 +38,24 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
         popover.animates = true
         popover.delegate = self
         popover.contentSize = NSSize(width: 380, height: 470)
-        popover.contentViewController = NSHostingController(
+
+        if let button = statusItem.button {
+            button.target = self
+            button.action = #selector(handleStatusClick(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+            button.imagePosition = .imageLeading
+        }
+
+        refreshStatusItem()
+        engine.onMenuBarNeedsUpdate = { [weak self] in
+            self?.refreshStatusItem()
+        }
+        observeDisplaySettings()
+    }
+
+    private func makePopoverContentController() -> NSViewController {
+        let controller = NSHostingController(
             rootView: PopoverView(
                 engine: engine,
                 renderPolicy: renderPolicy,
@@ -52,27 +68,8 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
                 }
             )
         )
-
-        if let button = statusItem.button {
-            button.target = self
-            button.action = #selector(handleStatusClick(_:))
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-            button.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-            button.imagePosition = .imageLeading
-        }
-
-        refreshStatusItem()
-        startObservingSnapshot()
-        observeDisplaySettings()
-    }
-
-    private func startObservingSnapshot() {
-        updateTask = Task { [weak self] in
-            while !Task.isCancelled {
-                self?.refreshStatusItem()
-                try? await Task.sleep(for: .milliseconds(900))
-            }
-        }
+        controller.sizingOptions = []
+        return controller
     }
 
     private func observeDisplaySettings() {
@@ -97,7 +94,10 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
         let resolvedTemp = settings.mainTempSource.resolveTemperature(in: snap)
         let tempText = resolvedTemp.map { $0 > 0 ? settings.temperatureUnit.format($0) : "--" } ?? "--"
         let sourceName = settings.mainTempSource.displayName(in: snap)
-        button.toolTip = "\(sourceName): \(tempText)"
+        let newToolTip = "\(sourceName): \(tempText)"
+        if button.toolTip != newToolTip {
+            button.toolTip = newToolTip
+        }
 
         let aggregateLoad: Double
         if snap.fans.isEmpty {
@@ -117,27 +117,37 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
         switch settings.menuBarDisplay {
         case .tempAndRPM:
             updateDial(to: aggregateLoad, on: button)
-            button.title = " \(tempText)"
+            let title = " \(tempText)"
+            if button.title != title { button.title = title }
         case .tempOnly:
             dialAnimationTask?.cancel()
             dialAnimationTask = nil
-            button.image = nil
-            button.title = tempText
+            if button.image != nil { button.image = nil }
+            if button.title != tempText { button.title = tempText }
         case .rpmOnly:
             updateDial(to: aggregateLoad, on: button)
-            button.title = " \(rpmText)"
+            let title = " \(rpmText)"
+            if button.title != title { button.title = title }
         case .iconOnly:
             updateDial(to: aggregateLoad, on: button)
-            button.title = ""
+            if !button.title.isEmpty { button.title = "" }
         }
     }
 
     private func updateDial(to nextLoad: Double, on button: NSStatusBarButton) {
         let clamped = min(1.0, max(0.0, nextLoad))
+        let nextBucket = Int((clamped * 40.0).rounded())
 
         if !hasInitialRender
+            || !renderPolicy.isPopoverVisible
             || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            || renderPolicy.isScreenLocked {
+            || renderPolicy.isScreenLocked
+            || abs(clamped - targetLoad) <= 0.12 {
+            if hasInitialRender && nextBucket == lastRenderedLoadBucket && button.image != nil {
+                targetLoad = clamped
+                displayedLoad = clamped
+                return
+            }
             hasInitialRender = true
             dialAnimationTask?.cancel()
             dialAnimationTask = nil
@@ -147,8 +157,8 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
             return
         }
 
-        if abs(clamped - targetLoad) <= 0.005 {
-            if cachedDialImage == nil {
+        if abs(clamped - targetLoad) <= 0.025 {
+            if button.image == nil {
                 button.image = dialImage(for: displayedLoad)
             }
             return
@@ -168,24 +178,30 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
                 let eased = 1.0 - pow(1.0 - progress, 3.0)
                 let nextDisplayed = self.animationStartLoad + (self.targetLoad - self.animationStartLoad) * eased
                 self.displayedLoad = nextDisplayed
-                currentButton.image = self.dialImage(for: nextDisplayed)
+                let bucket = Int((nextDisplayed * 40.0).rounded())
+                if bucket != self.lastRenderedLoadBucket || currentButton.image == nil {
+                    currentButton.image = self.dialImage(for: nextDisplayed)
+                }
 
                 if progress >= 1.0 {
                     self.dialAnimationTask = nil
                     return
                 }
-                try? await Task.sleep(for: .milliseconds(33))
+                try? await Task.sleep(for: .milliseconds(66))
             }
         }
     }
 
     private func dialImage(for aggregateLoad: Double) -> NSImage {
-        let loadBucket = Int((aggregateLoad * 200.0).rounded())
-        if loadBucket != lastRenderedLoadBucket || cachedDialImage == nil {
-            lastRenderedLoadBucket = loadBucket
-            cachedDialImage = Self.drawFanPowerDialIcon(load: aggregateLoad)
+        let clamped = min(1.0, max(0.0, aggregateLoad))
+        let loadBucket = Int((clamped * 40.0).rounded())
+        lastRenderedLoadBucket = loadBucket
+        if let cached = dialImageCache[loadBucket] {
+            return cached
         }
-        return cachedDialImage!
+        let image = Self.drawFanPowerDialIcon(load: Double(loadBucket) / 40.0)
+        dialImageCache[loadBucket] = image
+        return image
     }
 
     @objc private func handleStatusClick(_ sender: NSStatusBarButton) {
@@ -200,6 +216,10 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
         if popover.isShown {
             closePopover()
         } else if let button = statusItem.button {
+            engine.syncHistoryForVisiblePopover()
+            if popover.contentViewController == nil {
+                popover.contentViewController = makePopoverContentController()
+            }
             renderPolicy.setPopoverVisible(true)
             engine.rescheduleTimer()
             engine.pollNow()
@@ -215,6 +235,7 @@ public final class MenuBarController: NSObject, NSPopoverDelegate {
     public func popoverDidClose(_ notification: Notification) {
         renderPolicy.setPopoverVisible(false)
         engine.rescheduleTimer()
+        popover.contentViewController = nil
     }
 
     private func showContextMenu(from button: NSStatusBarButton) {
