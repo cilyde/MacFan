@@ -70,7 +70,7 @@ public final class FanControlEngine {
     public func rescheduleTimer() {
         pollTimer?.cancel()
         let interval: TimeInterval
-        if renderPolicy.isPopoverVisible {
+        if renderPolicy.needsFullSensorPoll {
             interval = settings.pollIntervalSeconds
         } else if hasAnyManualFanMode() {
             interval = min(5.0, max(settings.pollIntervalSeconds, 2.0))
@@ -154,7 +154,7 @@ public final class FanControlEngine {
     }
 
     private func currentPollScope() -> SensorPollScope {
-        if renderPolicy.isPopoverVisible || snapshot.sensors.isEmpty {
+        if renderPolicy.needsFullSensorPoll || snapshot.sensors.isEmpty {
             return .full
         }
 
@@ -271,43 +271,21 @@ public final class FanControlEngine {
             case .full:
                 let smcSensors = smcReader.readSMCTemperatures()
                 sensors = hidReader.readTemperatures()
-                if sensors.isEmpty {
-                    sensors = smcSensors
-                } else if !smcSensors.isEmpty {
-                    // Merge AppleSMC CPU core, GPU cluster, memory & ambient sensors alongside IOHID sensors
-                    var existingCategories = Set(sensors.map(\.category))
-                    existingCategories.remove(.cpu)
-                    existingCategories.remove(.gpu)
-                    existingCategories.remove(.other)
-                    var seenIDs = Set(sensors.map(\.id))
-                    for sensor in smcSensors where !seenIDs.contains(sensor.id) {
-                        if sensor.category == .cpu
-                            || sensor.category == .gpu
-                            || sensor.category == .other
-                            || !existingCategories.contains(sensor.category) {
-                            sensors.append(sensor)
-                            seenIDs.insert(sensor.id)
-                        }
-                    }
-                    sensors.sort { $0.temperatureCelsius > $1.temperatureCelsius }
-                }
+                mergeSMCSensors(smcSensors, into: &sensors)
             case .filtered(let categories, let sensorIDs):
                 let catArg = categories.isEmpty ? nil : categories
                 let idArg = sensorIDs.isEmpty ? nil : sensorIDs
                 sensors = hidReader.readTemperatures(categories: catArg, sensorIDs: idArg)
-                let needsSMCID = sensorIDs.contains { $0.hasPrefix("smc:") }
-                if sensors.isEmpty || needsSMCID {
+                let existingCategories = Set(sensors.map(\.category))
+                let existingIDs = Set(sensors.map(\.id))
+                let needsSMCCategory = categories.contains(.cpu)
+                    || categories.contains(.gpu)
+                    || categories.contains(.other)
+                    || !categories.isSubset(of: existingCategories)
+                let needsSMCID = !sensorIDs.isSubset(of: existingIDs)
+                if sensors.isEmpty || needsSMCCategory || needsSMCID {
                     let smcSensors = smcReader.readSMCTemperatures(categories: catArg, sensorIDs: idArg)
-                    if sensors.isEmpty {
-                        sensors = smcSensors
-                    } else {
-                        var seen = Set(sensors.map(\.id))
-                        for s in smcSensors where !seen.contains(s.id) {
-                            sensors.append(s)
-                            seen.insert(s.id)
-                        }
-                        sensors.sort { $0.temperatureCelsius > $1.temperatureCelsius }
-                    }
+                    mergeSMCSensors(smcSensors, into: &sensors, requiredSensorIDs: sensorIDs)
                 }
             }
             let realFans = smcReader.readFans()
@@ -347,6 +325,34 @@ public final class FanControlEngine {
             let nextSnapshot = ThermalSnapshot(sensors: sensors, fans: fans)
             completion(nextSnapshot, fanCount, usingSim)
         }
+    }
+
+    nonisolated static func mergeSMCSensors(
+        _ smcSensors: [ThermalSensor],
+        into sensors: inout [ThermalSensor],
+        requiredSensorIDs: Set<String> = []
+    ) {
+        guard !smcSensors.isEmpty else { return }
+        if sensors.isEmpty {
+            sensors = smcSensors
+            return
+        }
+        var existingCategories = Set(sensors.map(\.category))
+        existingCategories.remove(.cpu)
+        existingCategories.remove(.gpu)
+        existingCategories.remove(.other)
+        var seenIDs = Set(sensors.map(\.id))
+        for sensor in smcSensors where !seenIDs.contains(sensor.id) {
+            if requiredSensorIDs.contains(sensor.id)
+                || sensor.category == .cpu
+                || sensor.category == .gpu
+                || sensor.category == .other
+                || !existingCategories.contains(sensor.category) {
+                sensors.append(sensor)
+                seenIDs.insert(sensor.id)
+            }
+        }
+        sensors.sort { $0.temperatureCelsius > $1.temperatureCelsius }
     }
 
     private func recordHistory(from snap: ThermalSnapshot) {

@@ -19,4 +19,23 @@ final class RenderPolicyTests: XCTestCase {
         policy.setPopoverVisible(false)
         XCTAssertFalse(policy.shouldAnimate)
     }
+
+    @MainActor
+    func testNeedsFullSensorPollTracksPopoverAndSettings() {
+        let policy = RenderPolicy()
+        XCTAssertFalse(policy.needsFullSensorPoll)
+
+        policy.setSettingsVisible(true)
+        XCTAssertTrue(policy.needsFullSensorPoll)
+        XCTAssertFalse(policy.shouldAnimate)
+
+        policy.setPopoverVisible(true)
+        XCTAssertTrue(policy.needsFullSensorPoll)
+
+        policy.setSettingsVisible(false)
+        XCTAssertTrue(policy.needsFullSensorPoll)
+
+        policy.setPopoverVisible(false)
+        XCTAssertFalse(policy.needsFullSensorPoll)
+    }
 }

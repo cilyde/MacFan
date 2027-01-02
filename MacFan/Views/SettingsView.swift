@@ -174,6 +174,15 @@ public struct SettingsView: View {
         }
         .background(CilydeBrand.chassis(for: colorScheme))
         .tint(CilydeBrand.activeAccent(for: colorScheme))
+        .onAppear {
+            engine.renderPolicy.setSettingsVisible(true)
+            engine.rescheduleTimer()
+            engine.pollNow()
+        }
+        .onDisappear {
+            engine.renderPolicy.setSettingsVisible(false)
+            engine.rescheduleTimer()
+        }
     }
 
     private func settingRow<Control: View>(
